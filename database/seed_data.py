@@ -193,6 +193,18 @@ SIMULATED_USERS: List[Dict] = [
         "last_login_ip": "91.132.147.88",
         "last_login_at": "2026-12-09T04:12:09Z",
     },
+    {
+        "user_id": "USR-1016",
+        "username": "liam.okafor",
+        "full_name": "Liam Okafor [SIMULATED]",
+        "department": "Security Engineering",
+        "role": "sec_architect",
+        "privilege_level": "ADMIN",
+        "status": "ACTIVE",
+        "mfa_enabled": 1,
+        "last_login_ip": "10.10.2.99",
+        "last_login_at": "2026-12-10T08:15:00Z",
+    },
 ]
 
 SIMULATED_PERMISSIONS: List[Dict] = [
@@ -409,6 +421,18 @@ SIMULATED_DEVICES: List[Dict] = [
         "agent_version": "EDR-7.0.5",
         "alerts_count": 5,
     },
+    {
+        "device_id": "DEV-2011",
+        "hostname": "siem-core-01.sim.local",
+        "owner_user_id": "USR-1016",
+        "os": "Ubuntu 24.04 LTS",
+        "status": "ONLINE",
+        "security_posture": "HEALTHY",
+        "last_seen_at": "2026-12-10T08:16:00Z",
+        "ip_address": "10.10.2.99",
+        "agent_version": "EDR-7.4.2",
+        "alerts_count": 0,
+    },
 ]
 
 SIMULATED_AUTH_LOGS: List[Dict] = [
@@ -613,6 +637,19 @@ SIMULATED_AUTH_LOGS: List[Dict] = [
         "outcome": "SUCCESS",
         "risk_hint": "CRITICAL",
         "raw_message": "[SIMULATED] Successful login without MFA from 91.132.147.88 prior to canary alert",
+    },
+    {
+        "log_id": "LOG-5016",
+        "timestamp": "2026-12-10T08:15:00Z",
+        "user_id": "USR-1016",
+        "username": "liam.okafor",
+        "source_ip": "10.10.2.99",
+        "location": "London, UK (Corp Zero-Trust)",
+        "device_id": "DEV-2011",
+        "action": "LOGIN",
+        "outcome": "SUCCESS",
+        "risk_hint": "LOW",
+        "raw_message": "[SIMULATED] Hardware-backed YubiKey SSO login to siem-core-01",
     },
 ]
 
