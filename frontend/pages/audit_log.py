@@ -18,10 +18,10 @@ def render(api: APIClient) -> None:
     col_v1, col_v2 = st.columns([1, 3])
     with col_v1:
         if st.button("Verify Hash Chain Integrity", use_container_width=True):
-            res = api.verify_audit()
-            st.session_state["last_audit_verify"] = res
+            st.session_state["last_audit_verify"] = api.verify_audit()
     with col_v2:
-        v = st.session_state.get("last_audit_verify") or api.verify_audit()
+        v = api.verify_audit()
+        st.session_state["last_audit_verify"] = v
         if v["valid"]:
             st.success(
                 f"HASH CHAIN VALID — Checked {v['total_records']} record(s). "
