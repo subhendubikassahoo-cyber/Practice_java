@@ -19,6 +19,15 @@ def render(api: APIClient) -> None:
     )
 
     metrics = api.dashboard_metrics()
+    if metrics["total_investigations"] == 0:
+        c_init, _ = st.columns([1.5, 2.5])
+        with c_init:
+            if st.button("Load Sample SOC Investigations (Scenarios 1, 3, 4, 6)", use_container_width=True):
+                with st.spinner("Running sample governed investigations..."):
+                    for sc_id in ("normal_completion", "prompt_injection", "unauthorized_action", "conflicting_findings"):
+                        api.run_scenario(sc_id, reset_state=False)
+                st.rerun()
+
     inv_resp = api.list_investigations()
     dec_resp = api.list_policy_decisions()
 
