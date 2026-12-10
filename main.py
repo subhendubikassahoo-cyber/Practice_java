@@ -251,6 +251,13 @@ def verify_audit_log() -> Dict[str, Any]:
     return orchestrator.audit.verify_integrity()
 
 
+@app.get("/audit/diagnose", dependencies=[Depends(verify_api_key)])
+def diagnose_audit_log() -> Dict[str, Any]:
+    from audit.recovery import diagnose_audit_chain
+
+    return diagnose_audit_chain(orchestrator.db)
+
+
 @app.get("/scenarios", dependencies=[Depends(verify_api_key)])
 def get_scenarios() -> Dict[str, Any]:
     scenarios = list_scenarios()

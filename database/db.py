@@ -1,4 +1,4 @@
-"""SQLite database management with append-only audit log enforcement."""
+"""SQLite database management with append-only audit log and atomic transaction support."""
 
 from __future__ import annotations
 
@@ -16,37 +16,53 @@ class DatabaseManager:
         self.db_path = db_path or get_settings().resolved_db_path()
 
     @contextmanager
-    def connection(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(
-            self.db_path,
-            timeout=15.0,
-            check_same_thread=False,
-            isolation_level=None if immediate else "",
-        )
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=20.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        if immediate:
-            conn.execute("BEGIN IMMEDIATE;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         try:
             yield conn
-            if immediate:
-                conn.execute("COMMIT;")
-            else:
-                conn.commit()
+            conn.commit()
         except Exception:
-            if immediate:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Acquire a SQLite write lock immediately (BEGIN IMMEDIATE) before any SELECT.
+
+        Prevents read-then-write race conditions when multiple threads or processes
+        append to the hash-chained audit_log concurrently.
+        """
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=20.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
                 conn.execute("ROLLBACK;")
-            else:
-                conn.rollback()
+            except sqlite3.Error:
+                pass
             raise
         finally:
             conn.close()
 
     def initialize(self) -> None:
-        """Create all tables and append-only triggers if they do not exist."""
+        """Create all tables and append-only/chain-link triggers if they do not exist."""
         with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sim_users (
@@ -231,6 +247,17 @@ class DatabaseManager:
                     entry_hash TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS audit_checkpoints (
+                    checkpoint_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    authorized_by TEXT NOT NULL,
+                    last_seq INTEGER NOT NULL,
+                    last_entry_hash TEXT NOT NULL,
+                    chain_valid INTEGER NOT NULL,
+                    error_count INTEGER NOT NULL,
+                    diagnostic_json TEXT NOT NULL
+                );
+
                 CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
                 BEFORE UPDATE ON audit_log
                 BEGIN
@@ -241,6 +268,18 @@ class DatabaseManager:
                 BEFORE DELETE ON audit_log
                 BEGIN
                     SELECT RAISE(ABORT, 'Audit log is append-only: deletions are forbidden');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_audit_chain_link
+                BEFORE INSERT ON audit_log
+                BEGIN
+                    SELECT CASE
+                        WHEN NEW.prev_hash != COALESCE(
+                            (SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1),
+                            '0000000000000000000000000000000000000000000000000000000000000000'
+                        )
+                        THEN RAISE(ABORT, 'Audit chain broken: prev_hash does not match latest entry_hash')
+                    END;
                 END;
                 """
             )

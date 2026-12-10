@@ -1,27 +1,46 @@
-"""Append-only SQLite audit logger with hash chaining and secret redaction.
+"""Append-only SQLite audit logger with atomic BEGIN IMMEDIATE locking and hash chaining.
 
 Notice: No update or delete methods exist on this class, and the database
-schema enforces append-only semantics via SQLite BEFORE UPDATE/DELETE triggers.
+schema enforces append-only semantics via SQLite BEFORE UPDATE/DELETE triggers
+plus BEFORE INSERT chain-link validation.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from audit.hash_chain import GENESIS_HASH, compute_entry_hash, verify_chain
+from audit.hash_chain import (
+    GENESIS_HASH,
+    canonical_details_json,
+    compute_entry_hash,
+    verify_chain,
+)
 from database.db import DatabaseManager
-
-_AUDIT_WRITE_LOCK = threading.Lock()
 
 _SECRET_PATTERN = re.compile(
     r"(sk-[A-Za-z0-9_\-]{12,}|Bearer\s+[A-Za-z0-9._\-]+|api_key['\"]?\s*[:=]\s*['\"][^'\"]+['\"])",
     re.IGNORECASE,
 )
+
+# Per-database-path reentrant lock to prevent in-process multi-thread race conditions
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _get_db_lock(db_path: str) -> threading.RLock:
+    resolved = str(Path(db_path).resolve()) if db_path != ":memory:" else ":memory:"
+    with _DB_LOCKS_GUARD:
+        if resolved not in _DB_LOCKS:
+            _DB_LOCKS[resolved] = threading.RLock()
+        return _DB_LOCKS[resolved]
 
 
 def _redact_secrets(value: Any) -> Any:
@@ -30,7 +49,11 @@ def _redact_secrets(value: Any) -> Any:
         return _SECRET_PATTERN.sub("[REDACTED_SECRET]", value)
     if isinstance(value, dict):
         return {
-            k: ("[REDACTED_SECRET]" if any(s in str(k).lower() for s in ("api_key", "secret", "password", "token")) else _redact_secrets(v))
+            k: (
+                "[REDACTED_SECRET]"
+                if any(s in str(k).lower() for s in ("api_key", "secret", "password", "token"))
+                else _redact_secrets(v)
+            )
             for k, v in value.items()
         }
     if isinstance(value, list):
@@ -39,10 +62,11 @@ def _redact_secrets(value: Any) -> Any:
 
 
 class AuditLogger:
-    """Permanent append-only audit log manager."""
+    """Permanent append-only audit log manager with concurrency-safe hash chaining."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
+        self._lock = _get_db_lock(db.db_path)
 
     def log_event(
         self,
@@ -53,53 +77,62 @@ class AuditLogger:
         agent_id: Optional[str] = None,
         decision: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Append a single tamper-evident record to the audit log."""
+        """Atomically append a single tamper-evident record to the audit log."""
         event_id = f"AUD-{uuid.uuid4().hex[:12].upper()}"
         timestamp = datetime.now(timezone.utc).isoformat()
         safe_summary = _redact_secrets(summary)
         safe_details = _redact_secrets(details or {})
-        details_json = json.dumps(safe_details, sort_keys=True, default=str)
+        details_json = canonical_details_json(safe_details)
 
-        with _AUDIT_WRITE_LOCK:
-            with self.db.connection(immediate=True) as conn:
-                last = conn.execute(
-                    "SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1"
-                ).fetchone()
-                prev_hash = last["entry_hash"] if last else GENESIS_HASH
+        with self._lock:
+            max_attempts = 6
+            for attempt in range(max_attempts):
+                try:
+                    with self.db.immediate_transaction() as conn:
+                        last = conn.execute(
+                            "SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1"
+                        ).fetchone()
+                        prev_hash = last["entry_hash"] if last else GENESIS_HASH
 
-                entry_hash = compute_entry_hash(
-                    event_id=event_id,
-                    timestamp=timestamp,
-                    event_type=event_type,
-                    investigation_id=investigation_id,
-                    agent_id=agent_id,
-                    decision=decision,
-                    summary=safe_summary,
-                    details_json=details_json,
-                    prev_hash=prev_hash,
-                )
+                        entry_hash = compute_entry_hash(
+                            event_id=event_id,
+                            timestamp=timestamp,
+                            event_type=event_type,
+                            investigation_id=investigation_id,
+                            agent_id=agent_id,
+                            decision=decision,
+                            summary=safe_summary,
+                            details_json=details_json,
+                            prev_hash=prev_hash,
+                        )
 
-                conn.execute(
-                    """
-                    INSERT INTO audit_log
-                    (event_id, timestamp, event_type, investigation_id, agent_id, decision,
-                     summary, details_json, prev_hash, entry_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event_id,
-                        timestamp,
-                        event_type,
-                        investigation_id,
-                        agent_id,
-                        decision,
-                        safe_summary,
-                        details_json,
-                        prev_hash,
-                        entry_hash,
-                    ),
-                )
-                seq = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                        conn.execute(
+                            """
+                            INSERT INTO audit_log
+                            (event_id, timestamp, event_type, investigation_id, agent_id, decision,
+                             summary, details_json, prev_hash, entry_hash)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                event_id,
+                                timestamp,
+                                event_type,
+                                investigation_id,
+                                agent_id,
+                                decision,
+                                safe_summary,
+                                details_json,
+                                prev_hash,
+                                entry_hash,
+                            ),
+                        )
+                        seq = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" in str(exc).lower() and attempt < max_attempts - 1:
+                        time.sleep(0.05 * (2**attempt))
+                        continue
+                    raise
 
         return {
             "seq": seq,
@@ -191,10 +224,12 @@ class AuditLogger:
             ).fetchall()
 
         records = [dict(r) for r in rows]
-        valid, total_checked, errors = verify_chain(records)
+        valid, total_checked, errors, structured_errors = verify_chain(records)
         return {
             "valid": valid,
             "total_records": total_checked,
+            "error_count": len(errors),
             "errors": errors,
+            "structured_errors": structured_errors,
             "latest_hash": records[-1]["entry_hash"] if records else GENESIS_HASH,
         }

@@ -234,6 +234,13 @@ class APIClient:
             return self._request("GET", "/audit/verify")
         return _get_embedded_orchestrator().audit.verify_integrity()
 
+    def diagnose_audit(self) -> Dict[str, Any]:
+        if self._mode == "http":
+            return self._request("GET", "/audit/diagnose")
+        from audit.recovery import diagnose_audit_chain
+
+        return diagnose_audit_chain(_get_embedded_orchestrator().db)
+
     def list_scenarios(self) -> Dict[str, Any]:
         if self._mode == "http":
             return self._request("GET", "/scenarios")
