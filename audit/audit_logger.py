@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from audit.hash_chain import GENESIS_HASH, compute_entry_hash, verify_chain
 from database.db import DatabaseManager
+
+_AUDIT_WRITE_LOCK = threading.Lock()
 
 _SECRET_PATTERN = re.compile(
     r"(sk-[A-Za-z0-9_\-]{12,}|Bearer\s+[A-Za-z0-9._\-]+|api_key['\"]?\s*[:=]\s*['\"][^'\"]+['\"])",
@@ -57,45 +60,46 @@ class AuditLogger:
         safe_details = _redact_secrets(details or {})
         details_json = json.dumps(safe_details, sort_keys=True, default=str)
 
-        with self.db.connection() as conn:
-            last = conn.execute(
-                "SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            prev_hash = last["entry_hash"] if last else GENESIS_HASH
+        with _AUDIT_WRITE_LOCK:
+            with self.db.connection(immediate=True) as conn:
+                last = conn.execute(
+                    "SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                prev_hash = last["entry_hash"] if last else GENESIS_HASH
 
-            entry_hash = compute_entry_hash(
-                event_id=event_id,
-                timestamp=timestamp,
-                event_type=event_type,
-                investigation_id=investigation_id,
-                agent_id=agent_id,
-                decision=decision,
-                summary=safe_summary,
-                details_json=details_json,
-                prev_hash=prev_hash,
-            )
+                entry_hash = compute_entry_hash(
+                    event_id=event_id,
+                    timestamp=timestamp,
+                    event_type=event_type,
+                    investigation_id=investigation_id,
+                    agent_id=agent_id,
+                    decision=decision,
+                    summary=safe_summary,
+                    details_json=details_json,
+                    prev_hash=prev_hash,
+                )
 
-            conn.execute(
-                """
-                INSERT INTO audit_log
-                (event_id, timestamp, event_type, investigation_id, agent_id, decision,
-                 summary, details_json, prev_hash, entry_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_id,
-                    timestamp,
-                    event_type,
-                    investigation_id,
-                    agent_id,
-                    decision,
-                    safe_summary,
-                    details_json,
-                    prev_hash,
-                    entry_hash,
-                ),
-            )
-            seq = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute(
+                    """
+                    INSERT INTO audit_log
+                    (event_id, timestamp, event_type, investigation_id, agent_id, decision,
+                     summary, details_json, prev_hash, entry_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_id,
+                        timestamp,
+                        event_type,
+                        investigation_id,
+                        agent_id,
+                        decision,
+                        safe_summary,
+                        details_json,
+                        prev_hash,
+                        entry_hash,
+                    ),
+                )
+                seq = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
         return {
             "seq": seq,

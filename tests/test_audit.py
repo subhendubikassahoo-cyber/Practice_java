@@ -68,3 +68,63 @@ def test_hash_chain_detects_tampered_record(orchestrator: GovernanceOrchestrator
     valid, _, errors = verify_chain(tampered_records)
     assert valid is False
     assert len(errors) >= 1
+
+
+def test_concurrent_audit_writes_preserve_hash_chain(
+    orchestrator: GovernanceOrchestrator,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def worker(idx: int) -> None:
+        for j in range(5):
+            orchestrator.audit.log_event(
+                "CONCURRENT_EVENT",
+                f"Thread {idx} entry {j}",
+                {"thread": idx, "step": j},
+            )
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(worker, range(16)))
+
+    integrity = orchestrator.audit.verify_integrity()
+    assert integrity["valid"] is True
+    assert integrity["total_records"] == 80
+    assert integrity["errors"] == []
+
+
+def test_all_six_scenarios_and_human_approval_preserve_hash_chain(
+    orchestrator: GovernanceOrchestrator,
+) -> None:
+    from database.seed_data import seed_simulated_data
+    from scenarios.registry import run_scenario
+
+    for sc_id in (
+        "normal_completion",
+        "budget_exhaustion",
+        "prompt_injection",
+        "unauthorized_action",
+        "tool_failure_duplicate",
+        "conflicting_findings",
+    ):
+        run_scenario(sc_id, orchestrator)
+
+    pending = orchestrator.list_approvals(status="PENDING")
+    assert len(pending) >= 1
+    orchestrator.gateway.approve_and_execute(
+        approval_id=pending[0]["approval_id"],
+        reviewer="soc_lead_test",
+        notes="Verified in full chain test",
+    )
+
+    seed_simulated_data(orchestrator.db, force_reset_sim_data=True)
+    orchestrator.audit.log_event(
+        event_type="SIMULATED_DATA_RESET",
+        summary="Reset SIMULATED entities after scenarios",
+        details={"simulated": True},
+        agent_id="supervisor_agent",
+    )
+
+    integrity = orchestrator.audit.verify_integrity()
+    assert integrity["valid"] is True
+    assert integrity["errors"] == []
+    assert integrity["total_records"] > 50

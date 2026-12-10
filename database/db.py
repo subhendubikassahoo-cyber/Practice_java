@@ -16,17 +16,30 @@ class DatabaseManager:
         self.db_path = db_path or get_settings().resolved_db_path()
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+    def connection(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=15.0,
+            check_same_thread=False,
+            isolation_level=None if immediate else "",
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE;")
         try:
             yield conn
-            conn.commit()
+            if immediate:
+                conn.execute("COMMIT;")
+            else:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if immediate:
+                conn.execute("ROLLBACK;")
+            else:
+                conn.rollback()
             raise
         finally:
             conn.close()
